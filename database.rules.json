@@ -1,0 +1,11 @@
+{
+  "rules": {
+    "rooms": {
+      "$roomId": {
+        ".read": true,
+        ".write": true,
+        ".validate": "$roomId.matches(/^[a-zA-Z0-9_-]{3,16}$/)"
+      }
+    }
+  }
+}
