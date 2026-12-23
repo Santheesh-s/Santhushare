@@ -915,9 +915,9 @@
       <div class="card-head">
         <div class="card-title">Send Files (Full-Duplex)</div>
         <div class="flex">
+          <button id="setSaveFolderBtn" class="btn-sm hidden" title="Pick a subfolder like Downloads\WiFiDrop once — remembered across refreshes and all incoming files stream straight to disk">📁 Set Download Folder</button>
+          <button id="clearSaveFolderBtn" class="btn-sm btn-danger hidden" title="Stop auto-saving to folder">×</button>
           <label class="checkbox-lbl"><input type="checkbox" id="autoDownloadChk" checked> Auto-download received</label>
-          <label class="checkbox-lbl"><input type="checkbox" id="diskStreamChk" checked> Direct-to-disk (≥250 MB)</label>
-          <label class="checkbox-lbl" title="Off by default for maximum LAN transfer speed"><input type="checkbox" id="verifyChecksumChk"> Verify CRC32</label>
         </div>
       </div>
 
@@ -1650,9 +1650,9 @@
    * 6. APP STATE
    * ========================================================================= */
   const MAX_HISTORY = 50;
-  const LOGICAL_CHUNK = 2 * 1024 * 1024;   // 2 MB disk read batch (with prefetch)
-  const HIGH_WATER = 3 * 1024 * 1024;      // 3 MB in-flight window (stable on WiFi & disk streams)
-  const LOW_WATER = 1024 * 1024;           // 1 MB resume threshold
+  const LOGICAL_CHUNK = 4 * 1024 * 1024;   // 4 MB disk read batch (with prefetch)
+  const HIGH_WATER = 8 * 1024 * 1024;      // 8 MB in-flight window (max LAN speed, 2x below Chrome's 16 MB cap)
+  const LOW_WATER = 4 * 1024 * 1024;       // 4 MB tight resume threshold (keeps pipe saturated)
   const WIRE_HEADER = 12;                  // [tid:u32][offHi:u32][offLo:u32]
 
   const state = {
@@ -1683,6 +1683,7 @@
     scanStream: null,
     scanLoop: false,
     scanTarget: null,
+    saveDirHandle: null,
   };
 
   /* =========================================================================
@@ -1837,10 +1838,10 @@
     ch.onopen = () => {
       clearTimeout(state.connectTimer);
       log('Control channel open', 'ok');
-      // Use 64 KB wire slices — optimal recovery on WiFi packet loss & safe across all browsers
+      // Use max safe wire slice (up to 256 KB) for lowest IPC/SCTP overhead
       try {
         const maxMsg = state.pc?.sctp?.maxMessageSize || 65536;
-        state.wireChunkSize = Math.max(16384, Math.min(65536, maxMsg)) - WIRE_HEADER;
+        state.wireChunkSize = Math.max(16384, Math.min(262144, maxMsg)) - WIRE_HEADER;
       } catch (_) {
         state.wireChunkSize = 64 * 1024 - WIRE_HEADER;
       }
@@ -2378,13 +2379,13 @@
         if (!ch || ch.readyState !== 'open' || ch.bufferedAmount <= LOW_WATER || xfer.status !== 'active') {
           finish();
         }
-      }, 6);
+      }, 1);
     });
   }
 
   async function pumpSender(xfer) {
     const ch = state.data;
-    const verify = $('verifyChecksumChk').checked;
+    const verify = false; // CRC32 disabled for maximum LAN speed
     const maxSlice = state.wireChunkSize;
     let lastUi = 0;
     try {
@@ -2423,11 +2424,14 @@
           const sliceLen = Math.min(maxSlice, batchU8.length - localOff);
           const absOff = xfer.transferred;
           const packet = new ArrayBuffer(WIRE_HEADER + sliceLen);
-          const dv = new DataView(packet);
-          dv.setUint32(0, xfer.tid, true);
-          dv.setUint32(4, Math.floor(absOff / 0x100000000), true);
-          dv.setUint32(8, absOff >>> 0, true);
-          new Uint8Array(packet, WIRE_HEADER).set(batchU8.subarray(localOff, localOff + sliceLen));
+          const pU8 = new Uint8Array(packet);
+          const t = xfer.tid;
+          const hi = Math.floor(absOff / 0x100000000);
+          const lo = absOff >>> 0;
+          pU8[0] = t & 255; pU8[1] = (t >>> 8) & 255; pU8[2] = (t >>> 16) & 255; pU8[3] = (t >>> 24) & 255;
+          pU8[4] = hi & 255; pU8[5] = (hi >>> 8) & 255; pU8[6] = (hi >>> 16) & 255; pU8[7] = (hi >>> 24) & 255;
+          pU8[8] = lo & 255; pU8[9] = (lo >>> 8) & 255; pU8[10] = (lo >>> 16) & 255; pU8[11] = (lo >>> 24) & 255;
+          pU8.set(batchU8.subarray(localOff, localOff + sliceLen), WIRE_HEADER);
           try {
             ch.send(packet);
             retries = 0;
@@ -2485,8 +2489,159 @@
   }
 
   const DISK_STREAM_THRESHOLD = 250 * 1024 * 1024; // 250 MB
-  const DISK_FLUSH_BYTES = 8 * 1024 * 1024;        // 8 MB batched disk writes
+  const DISK_FLUSH_BYTES = 16 * 1024 * 1024;       // 16 MB batched disk writes (fewer stalls, faster streaming)
   const SUPPORTS_SAVE_PICKER = typeof window.showSaveFilePicker === 'function';
+  const SUPPORTS_DIR_PICKER = typeof window.showDirectoryPicker === 'function';
+
+  // IndexedDB helpers to remember chosen download folder handle across refreshes
+  function idbOpen() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('wifidrop-db', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('handles');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  async function idbSetHandle(handle) {
+    try {
+      const db = await idbOpen();
+      const tx = db.transaction('handles', 'readwrite');
+      if (handle) tx.objectStore('handles').put(handle, 'saveDir');
+      else tx.objectStore('handles').delete('saveDir');
+      await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; });
+      db.close();
+    } catch (_) {}
+  }
+  async function idbGetHandle() {
+    try {
+      const db = await idbOpen();
+      const tx = db.transaction('handles', 'readonly');
+      const req = tx.objectStore('handles').get('saveDir');
+      const val = await new Promise((res) => { req.onsuccess = () => res(req.result || null); req.onerror = () => res(null); });
+      db.close();
+      return val;
+    } catch (_) { return null; }
+  }
+
+  function updateSaveFolderUI() {
+    if (!SUPPORTS_DIR_PICKER) return;
+    const setBtn = $('setSaveFolderBtn');
+    const clrBtn = $('clearSaveFolderBtn');
+    setBtn.classList.remove('hidden');
+    if (state.saveDirHandle) {
+      if (state.saveDirNeedsPerm) {
+        setBtn.textContent = `📁 Enable: ${state.saveDirHandle.name}`;
+        setBtn.classList.remove('btn-success');
+        setBtn.classList.add('btn-warn');
+      } else {
+        setBtn.textContent = `📁 Saving to: ${state.saveDirHandle.name}`;
+        setBtn.classList.remove('btn-warn');
+        setBtn.classList.add('btn-success');
+      }
+      clrBtn.classList.remove('hidden');
+    } else {
+      setBtn.textContent = '📁 Set Download Folder';
+      setBtn.classList.remove('btn-success', 'btn-warn');
+      clrBtn.classList.add('hidden');
+    }
+  }
+
+  async function restoreSaveFolder() {
+    if (!SUPPORTS_DIR_PICKER) return;
+    const saved = await idbGetHandle();
+    if (!saved) return;
+    state.saveDirHandle = saved;
+    try {
+      const perm = await saved.queryPermission({ mode: 'readwrite' });
+      state.saveDirNeedsPerm = perm !== 'granted';
+    } catch (_) {
+      state.saveDirNeedsPerm = true;
+    }
+    updateSaveFolderUI();
+  }
+
+  async function pickSaveFolder() {
+    if (!SUPPORTS_DIR_PICKER) {
+      toast('Folder auto-save needs Chrome or Edge on desktop');
+      return;
+    }
+    // If we have a remembered handle waiting for permission after refresh, re-grant in one click
+    if (state.saveDirHandle && state.saveDirNeedsPerm) {
+      try {
+        const perm = await state.saveDirHandle.requestPermission({ mode: 'readwrite' });
+        if (perm === 'granted') {
+          state.saveDirNeedsPerm = false;
+          updateSaveFolderUI();
+          toast(`Resumed saving to "${state.saveDirHandle.name}"`);
+          log(`Re-enabled saved folder: ${state.saveDirHandle.name}`, 'ok');
+          return;
+        }
+      } catch (_) {}
+    }
+    try {
+      const handle = await window.showDirectoryPicker({ mode: 'readwrite', startIn: 'downloads' });
+      state.saveDirHandle = handle;
+      state.saveDirNeedsPerm = false;
+      await idbSetHandle(handle);
+      updateSaveFolderUI();
+      toast(`All incoming files will stream straight to "${handle.name}"`);
+      log(`Auto-save folder set: ${handle.name} (remembered across refreshes)`, 'ok');
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (e && e.name === 'SecurityError') {
+        toast('Chrome blocks top-level Downloads — create a subfolder like Downloads\\WiFiDrop and pick it');
+      } else {
+        toast('Could not select folder: ' + (e.message || e));
+      }
+      log(`Folder picker note: ${e.message}`, 'warn');
+    }
+  }
+
+  async function getUniqueFileHandle(dirHandle, rawName) {
+    const safeName = (rawName || 'download.bin').replace(/[\\/:*?"<>|]/g, '_');
+    const dot = safeName.lastIndexOf('.');
+    const base = dot > 0 ? safeName.slice(0, dot) : safeName;
+    const ext = dot > 0 ? safeName.slice(dot) : '';
+    let candidate = safeName;
+    for (let i = 1; i <= 50; i++) {
+      try {
+        await dirHandle.getFileHandle(candidate, { create: false });
+        candidate = `${base} (${i})${ext}`;
+      } catch (err) {
+        if (err && err.name === 'NotFoundError') {
+          return { handle: await dirHandle.getFileHandle(candidate, { create: true }), name: candidate };
+        }
+        break;
+      }
+    }
+    return { handle: await dirHandle.getFileHandle(safeName, { create: true }), name: safeName };
+  }
+
+  async function prepareFolderStream(xfer) {
+    try {
+      const { handle, name } = await getUniqueFileHandle(state.saveDirHandle, xfer.name);
+      const writable = await handle.createWritable();
+      if (xfer.closing || xfer.status === 'cancelled' || xfer.status === 'done') {
+        try { await writable.abort(); } catch (_) {}
+        return;
+      }
+      xfer.savedName = name;
+      xfer.writable = writable;
+      xfer.mode = 'disk';
+      if (xfer.chunks && xfer.chunks.length) {
+        for (const c of xfer.chunks) { xfer.writeBuf.push(c); xfer.writeBytes += c.byteLength; }
+        xfer.chunks = [];
+        flushDiskQueue(xfer, false);
+      }
+      if (xfer.remoteDone && xfer.transferred >= xfer.size) {
+        finalizeReceive(xfer, xfer.remoteCrc);
+      }
+    } catch (e) {
+      // Permission expired or error: fall back cleanly to RAM Blob without breaking transfer
+      xfer.mode = 'ram';
+      log(`Folder write unavailable for "${xfer.name}" (${e.message}) — falling back to RAM download`, 'warn');
+    }
+  }
 
   function mergeU8List(list) {
     if (list.length === 1) return list[0];
@@ -2570,7 +2725,7 @@
 
   function onIncomingFileMeta(msg) {
     const size = msg.size || 0;
-    const wantDisk = $('diskStreamChk').checked && SUPPORTS_SAVE_PICKER && size >= DISK_STREAM_THRESHOLD;
+    const useFolder = !!(state.saveDirHandle && !state.saveDirNeedsPerm && SUPPORTS_DIR_PICKER);
     const key = `recv:${msg.tid}`;
     const xfer = {
       tid: msg.tid,
@@ -2579,8 +2734,8 @@
       name: msg.name || 'download.bin',
       size,
       type: msg.type || 'application/octet-stream',
-      mode: wantDisk ? 'pending-disk' : 'ram',
-      awaitingSave: wantDisk,
+      mode: useFolder ? 'pending-disk' : 'ram',
+      awaitingSave: false,
       closing: false,
       writable: null,
       writeBuf: [],
@@ -2590,41 +2745,38 @@
       chunks: [],
       transferred: 0,
       crc: 0,
-      verifyCrc: $('verifyChecksumChk').checked,
+      verifyCrc: false, // CRC32 disabled for maximum LAN speed
+      remoteDone: false,
+      remoteCrc: null,
       lastUi: 0,
-      status: wantDisk ? 'paused' : 'active',
+      status: 'active',
       errorMsg: '',
       startTime: performance.now(),
       lastTick: performance.now(),
+      lastMoveAt: performance.now(),
       lastBytes: 0,
       speed: 0
     };
     state.transfers.set(key, xfer);
-    if (wantDisk) {
-      // Immediately pause sender so multi-GB file never fills browser RAM before user picks destination
-      sendCtrl({ t: 'file-ctrl', tid: xfer.tid, targetDir: 'send', action: 'pause' });
-      log(`Large file "${xfer.name}" (${formatBytes(size)}) — click "Save to Disk" to stream with low RAM`, 'warn');
-      notify('WiFiDrop — Large File Ready', `Click "Save to Disk" for ${xfer.name} (${formatBytes(size)})`);
-      toast(`Click "Save to Disk" for ${xfer.name}`);
-      switchTab('share');
+    if (useFolder) {
+      prepareFolderStream(xfer);
+      log(`Streaming "${xfer.name}" (${formatBytes(size)}) directly to "${state.saveDirHandle.name}/"`);
     } else {
-      if (size >= 1024 * 1024 * 1024 && !SUPPORTS_SAVE_PICKER) {
-        log(`Warning: "${xfer.name}" is ${formatBytes(size)} and this browser lacks showSaveFilePicker — RAM may run low`, 'warn');
-      }
       log(`Receiving "${xfer.name}" (${formatBytes(size)}) from ${state.peerName}`);
-      notify('WiFiDrop — Incoming File', `${xfer.name} (${formatBytes(size)}) from ${state.peerName}`);
     }
+    notify('WiFiDrop — Incoming File', `${xfer.name} (${formatBytes(size)}) from ${state.peerName}`);
     renderTransfers();
     if (xfer.size === 0) finalizeReceive(xfer, null);
   }
 
   function handleBinaryChunk(buf) {
     if (buf.byteLength < WIRE_HEADER) return;
-    const dv = new DataView(buf);
-    const tid = dv.getUint32(0, true);
+    const u8 = new Uint8Array(buf);
+    const tid = (u8[0] | (u8[1] << 8) | (u8[2] << 16) | (u8[3] << 24)) >>> 0;
     const xfer = state.transfers.get(`recv:${tid}`);
     if (!xfer || xfer.dir !== 'recv' || xfer.closing || xfer.status === 'done' || xfer.status === 'cancelled' || xfer.status === 'error') return;
-    const payload = new Uint8Array(buf, WIRE_HEADER).slice();
+    // Zero-copy view avoids duplicating every packet in RAM (huge speed boost on GB files)
+    const payload = new Uint8Array(buf, WIRE_HEADER);
     if (xfer.mode === 'disk' && xfer.writable) {
       xfer.writeBuf.push(payload);
       xfer.writeBytes += payload.byteLength;
@@ -2635,9 +2787,16 @@
     xfer.transferred += payload.byteLength;
     if (xfer.verifyCrc) xfer.crc = crc32Update(xfer.crc, payload);
     updateTransferSpeed(xfer);
-    // Throttled UI update (~160ms) so main thread stays focused on receiving bytes
+
+    // Finalize ONLY after ALL bytes have arrived (fixes premature DONE race between ctrl & data channels)
+    if (xfer.transferred >= xfer.size && (xfer.remoteDone || xfer.size === 0)) {
+      finalizeReceive(xfer, xfer.remoteCrc);
+      return;
+    }
+
+    // Throttled UI update (~200ms) so main thread stays focused on receiving bytes
     const now = performance.now();
-    if (now - (xfer.lastUi || 0) > 160) {
+    if (now - (xfer.lastUi || 0) > 200) {
       xfer.lastUi = now;
       renderTransfers();
       updateTitleBadge();
@@ -2680,12 +2839,18 @@
       renderTransfers();
       updateTitleBadge();
     } else if (msg.action === 'done' && xfer.dir === 'recv') {
-      finalizeReceive(xfer, msg.crc || null);
+      xfer.remoteDone = true;
+      xfer.remoteCrc = msg.crc || null;
+      // Do NOT finalize early if binary data packets are still in flight!
+      if (xfer.transferred >= xfer.size) {
+        finalizeReceive(xfer, xfer.remoteCrc);
+      }
     }
   }
 
   async function finalizeReceive(xfer, remoteCrc) {
-    const verify = $('verifyChecksumChk').checked && !!remoteCrc;
+    if (xfer.closing || xfer.status === 'done') return;
+    const verify = xfer.verifyCrc && !!remoteCrc;
     const localCrc = crcHex(xfer.crc);
     const crcOk = verify ? (localCrc === remoteCrc) : null;
     const histId = 'h_' + Date.now() + '_' + xfer.tid;
@@ -3143,8 +3308,19 @@
   QRGen.draw($('hostQrCanvas'), '', 188);
   QRGen.draw($('joinQrCanvas'), '', 188);
   renderHistory();
+  updateSaveFolderUI();
+  restoreSaveFolder();
   bindGameInput();
   gameDraw();
+
+  $('setSaveFolderBtn').addEventListener('click', pickSaveFolder);
+  $('clearSaveFolderBtn').addEventListener('click', async () => {
+    state.saveDirHandle = null;
+    state.saveDirNeedsPerm = false;
+    await idbSetHandle(null);
+    updateSaveFolderUI();
+    toast('Download folder cleared (using normal auto-download)');
+  });
 
   $('deviceName').addEventListener('input', (e) => {
     state.name = e.target.value.trim().slice(0, 32) || detectDeviceName();
